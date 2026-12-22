@@ -5,12 +5,39 @@ import random
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import colorchooser, filedialog, messagebox
 from tkinter import ttk
 
 from PIL import Image, ImageTk
 
 import collage
+
+
+# 与「年终总结器」一致的 6 组渐变模板（顶部色 -> 底部色）
+YEAR_GRADIENT_PRESETS: tuple[tuple[str, str, str], ...] = (
+    ("落日", "#FF7099", "#FFDD52"),
+    ("海浪", "#09E3BD", "#0877DC"),
+    ("蓝紫", "#96B8FF", "#8252F6"),
+    ("橘红", "#FFB55D", "#FE4A43"),
+    ("晚霞", "#F790E3", "#8653EA"),
+    ("青柠", "#C9F596", "#12C991"),
+)
+
+ACCENT = "#FA573D"
+
+
+def _hex_to_rgb(value: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    t = value.strip().lstrip("#")
+    if len(t) != 6:
+        return fallback
+    try:
+        return (int(t[0:2], 16), int(t[2:4], 16), int(t[4:6], 16))
+    except ValueError:
+        return fallback
+
+
+def _rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return "#{:02X}{:02X}{:02X}".format(*rgb)
 
 
 class CollageGui(tk.Tk):
@@ -447,10 +474,16 @@ class YearCollageTab(ttk.Frame):
 
         self.year_var = tk.StringVar(value="2025")
 
-        # 固定渐变配色（上->下）
+        # 渐变配色（顶部 -> 底部），默认使用「落日」模板，可切换预设或自选
         self.year_style_var = tk.StringVar(value="渐变")
-        self.year_grad_top = (255, 209, 102)  # #ffd166
-        self.year_grad_bot = (239, 71, 111)   # #ef476f
+        _preset_name, top_hex, bot_hex = YEAR_GRADIENT_PRESETS[0]
+        self.grad_top_var = tk.StringVar(value=top_hex)
+        self.grad_bot_var = tk.StringVar(value=bot_hex)
+        self.year_grad_top = _hex_to_rgb(top_hex, (255, 209, 102))
+        self.year_grad_bot = _hex_to_rgb(bot_hex, (239, 71, 111))
+        self._swatches: list[tk.Canvas] = []
+        self._color_chips: list[tk.Label] = []
+        self._last_forbidden_mask: collage.Image.Image | None = None
 
         self.avg_var = tk.DoubleVar(value=0.80)
         self.avg_label_var = tk.StringVar(value=f"{self.avg_var.get():.2f}")
@@ -526,8 +559,83 @@ class YearCollageTab(ttk.Frame):
         ttk.Label(left, text="文字(数字，例如 2025)").grid(row=10, column=0, sticky="w")
         ttk.Entry(left, textvariable=self.year_var, width=14).grid(row=11, column=0, sticky="w", pady=(4, 10))
 
-        ttk.Label(left, text="文字样式").grid(row=12, column=0, sticky="w")
-        ttk.Label(left, text="固定：竖向渐变").grid(row=13, column=0, sticky="w", pady=(0, 10))
+        ttk.Label(left, text="文字样式").grid(row=12, column=0, sticky="w", pady=(0, 4))
+
+        grad_card = tk.Frame(
+            left,
+            bg="#FFFFFF",
+            highlightbackground="#E4E5E8",
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+        grad_card.grid(row=13, column=0, sticky="ew", pady=(0, 10))
+        grad_card.columnconfigure(0, weight=1)
+
+        grad_head = tk.Frame(grad_card, bg="#FFFFFF")
+        grad_head.grid(row=0, column=0, sticky="ew")
+        tk.Label(
+            grad_head,
+            text="渐变颜色",
+            bg="#FFFFFF",
+            fg="#222428",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        tk.Button(
+            grad_head,
+            text="反转",
+            command=self._on_reverse_gradient,
+            bg="#FFFFFF",
+            fg=ACCENT,
+            activeforeground="#E9482E",
+            activebackground="#FFF4F1",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="right")
+
+        swatch_row = tk.Frame(grad_card, bg="#FFFFFF")
+        swatch_row.grid(row=1, column=0, sticky="ew", pady=(8, 8))
+        for i, (_name, t_hex, b_hex) in enumerate(YEAR_GRADIENT_PRESETS):
+            c = tk.Canvas(
+                swatch_row,
+                width=44,
+                height=30,
+                highlightthickness=0,
+                bd=0,
+                cursor="hand2",
+            )
+            c.grid(row=0, column=i, padx=(0, 6) if i < len(YEAR_GRADIENT_PRESETS) - 1 else 0)
+            self._draw_swatch(c, t_hex, b_hex, False)
+            c.bind("<Button-1>", lambda _e, t=t_hex, b=b_hex: self._on_pick_preset(t, b))
+            self._swatches.append(c)
+
+        colors_row = tk.Frame(grad_card, bg="#FFFFFF")
+        colors_row.grid(row=2, column=0, sticky="ew")
+        colors_row.columnconfigure(0, weight=1)
+        colors_row.columnconfigure(1, weight=1)
+        for col, var in enumerate((self.grad_top_var, self.grad_bot_var)):
+            box = tk.Frame(
+                colors_row,
+                bg="#FFFFFF",
+                highlightbackground="#DFE1E5",
+                highlightthickness=1,
+                padx=6,
+                pady=4,
+            )
+            box.grid(row=0, column=col, sticky="ew", padx=(0, 8) if col == 0 else 0)
+            chip = tk.Label(box, width=2, relief="solid", bd=1, cursor="hand2")
+            chip.pack(side="left", padx=(0, 5))
+            ent = ttk.Entry(box, textvariable=var, width=9, justify="center")
+            ent.pack(side="left", fill="x", expand=True)
+            chip.bind("<Button-1>", lambda _e, v=var: self._on_choose_color(v))
+            ent.bind("<FocusOut>", lambda _e, v=var: self._on_hex_commit(v))
+            ent.bind("<Return>", lambda _e, v=var: self._on_hex_commit(v))
+            ent.bind("<KeyRelease>", lambda _e, v=var: self._on_hex_input(v))
+            self._color_chips.append(chip)
+
+        self._sync_gradient_ui(update_preview=False)
 
         ttk.Label(left, text="平均度(越大越平均，步进0.01)").grid(row=14, column=0, sticky="w")
         avg = ttk.Scale(left, from_=0.0, to=1.0, variable=self.avg_var, orient="horizontal", command=self._on_avg_changed)
@@ -600,18 +708,86 @@ class YearCollageTab(ttk.Frame):
             self.output_size_var.get().strip(),
             self.year_var.get().strip(),
             self.year_style_var.get().strip(),
+            self.grad_top_var.get().strip().upper(),
+            self.grad_bot_var.get().strip().upper(),
             self._snap01(float(self.avg_var.get())),
         )
 
-    def _apply_palette(self, preset: tuple[str, str | None, str | None, str | None]) -> None:
-        style, solid, top, bot = preset
-        self.year_style_var.set(style)
-        if solid:
-            self.year_color_var.set(solid)
-        if top:
-            self.year_grad_top_var.set(top)
-        if bot:
-            self.year_grad_bot_var.set(bot)
+    @staticmethod
+    def _draw_swatch(canvas: tk.Canvas, top_hex: str, bot_hex: str, selected: bool) -> None:
+        """绘制 1px 逐行的竖向渐变色板，选中时加强调色边框。"""
+        canvas.delete("all")
+        top = _hex_to_rgb(top_hex, (255, 255, 255))
+        bot = _hex_to_rgb(bot_hex, (255, 255, 255))
+        w = max(1, int(canvas["width"]))
+        h = max(1, int(canvas["height"]))
+        for y in range(h):
+            t = y / float(h - 1) if h > 1 else 0.0
+            color = "#{:02X}{:02X}{:02X}".format(
+                *[int(round(top[i] * (1 - t) + bot[i] * t)) for i in range(3)]
+            )
+            canvas.create_line(0, y, w, y, fill=color)
+        canvas.create_rectangle(
+            0, 0, w - 1, h - 1,
+            outline=ACCENT if selected else "#BBBEC4",
+            width=3 if selected else 1,
+        )
+
+    def _sync_gradient_ui(self, update_preview: bool = True) -> None:
+        """把颜色输入同步到 RGB 状态、色块与色板选中态，并即时刷新预览。"""
+        top = self.grad_top_var.get().strip().upper()
+        bot = self.grad_bot_var.get().strip().upper()
+        self.year_grad_top = _hex_to_rgb(top, self.year_grad_top)
+        self.year_grad_bot = _hex_to_rgb(bot, self.year_grad_bot)
+        top = _rgb_to_hex(self.year_grad_top)
+        bot = _rgb_to_hex(self.year_grad_bot)
+        self.grad_top_var.set(top)
+        self.grad_bot_var.set(bot)
+
+        for chip, hex_color in zip(self._color_chips, (top, bot)):
+            chip.configure(bg=hex_color)
+
+        for canvas, (_name, t_hex, b_hex) in zip(self._swatches, YEAR_GRADIENT_PRESETS):
+            self._draw_swatch(canvas, t_hex, b_hex, (t_hex.upper(), b_hex.upper()) == (top, bot))
+
+        if update_preview:
+            self._last_key = self._current_key()
+            self._refresh_preview_gradient()
+
+    def _refresh_preview_gradient(self) -> None:
+        """仅重绘数字渐变，不重新计算照片布局。"""
+        if self._last_preview_img is None or self._last_forbidden_mask is None:
+            return
+        img = self._apply_year_overlay(self._last_preview_img, self._last_forbidden_mask)
+        preview = img.copy()
+        preview.thumbnail((720, 720))
+        self._preview_tk = ImageTk.PhotoImage(preview)
+        self.preview_label.configure(image=self._preview_tk)
+
+    def _on_pick_preset(self, top_hex: str, bot_hex: str) -> None:
+        self.grad_top_var.set(top_hex)
+        self.grad_bot_var.set(bot_hex)
+        self._sync_gradient_ui()
+
+    def _on_reverse_gradient(self) -> None:
+        top = self.grad_top_var.get()
+        self.grad_top_var.set(self.grad_bot_var.get())
+        self.grad_bot_var.set(top)
+        self._sync_gradient_ui()
+
+    def _on_choose_color(self, var: tk.StringVar) -> None:
+        chosen = colorchooser.askcolor(initialcolor=var.get(), title="选择渐变颜色")
+        if chosen and chosen[1]:
+            var.set(chosen[1].upper())
+            self._sync_gradient_ui()
+
+    def _on_hex_input(self, var: tk.StringVar) -> None:
+        value = var.get().strip()
+        if re.fullmatch(r"#?[0-9A-Fa-f]{6}", value):
+            self._sync_gradient_ui()
+
+    def _on_hex_commit(self, var: tk.StringVar) -> None:
+        self._sync_gradient_ui()
 
     def _apply_year_overlay(self, img: Image.Image, mask: collage.Image.Image) -> Image.Image:
         if mask is None:
@@ -622,19 +798,20 @@ class YearCollageTab(ttk.Frame):
         if m.size != img.size:
             m = m.resize(img.size, resample=collage.Image.Resampling.NEAREST)
 
-        # 固定竖向渐变
+        # 与参考页一致的线性竖向渐变；先生成 1×H 条带再拉伸，避免逐像素双重循环
         top = self.year_grad_top
         bot = self.year_grad_bot
-        grad = Image.new("RGB", img.size)
-        px = grad.load()
         h = max(1, img.size[1])
+        strip = Image.new("RGB", (1, h))
+        px = strip.load()
         for y in range(h):
             t = y / float(h - 1) if h > 1 else 0.0
-            r = int(round(top[0] * (1 - t) + bot[0] * t))
-            g = int(round(top[1] * (1 - t) + bot[1] * t))
-            b = int(round(top[2] * (1 - t) + bot[2] * t))
-            for x in range(img.size[0]):
-                px[x, y] = (r, g, b)
+            px[0, y] = (
+                int(round(top[0] * (1 - t) + bot[0] * t)),
+                int(round(top[1] * (1 - t) + bot[1] * t)),
+                int(round(top[2] * (1 - t) + bot[2] * t)),
+            )
+        grad = strip.resize(img.size, resample=Image.Resampling.NEAREST)
         out = img.copy()
         out.paste(grad, (0, 0), mask=m)
         return out
@@ -652,6 +829,7 @@ class YearCollageTab(ttk.Frame):
             self.status_var.set("")
             self.stats_var.set("")
             self._last_preview_img = None
+            self._last_forbidden_mask = None
 
     def _choose_output(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -770,6 +948,7 @@ class YearCollageTab(ttk.Frame):
 
             if not high_quality:
                 self._last_preview_img = img
+                self._last_forbidden_mask = forbidden_mask
 
                 preview = img.copy()
                 preview.thumbnail((720, 720))

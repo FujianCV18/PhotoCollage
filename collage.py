@@ -803,6 +803,71 @@ def compute_layout_slice_excluding_mask(
     return placed_all
 
 
+def _complementary_free_rects(
+    strokes: Sequence[Rect],
+    width: int,
+    height: int,
+) -> list[Rect]:
+    """解析计算笔画矩形集的精确互补自由矩形（与图像分辨率无关）。
+
+    用所有笔画的 x/y 边界做坐标压缩，得到若干网格单元；自由单元按行合并连续段，
+    再纵向合并相同 x 范围的段，得到互不重叠、并集恰为「画布减去笔画」的矩形集。
+    """
+    if width <= 0 or height <= 0:
+        return []
+    xs = sorted(
+        {0, width}
+        | {r.x for r in strokes if 0 < r.x < width}
+        | {r.x + r.w for r in strokes if 0 < r.x + r.w < width}
+    )
+    ys = sorted(
+        {0, height}
+        | {r.y for r in strokes if 0 < r.y < height}
+        | {r.y + r.h for r in strokes if 0 < r.y + r.h < height}
+    )
+    nx, ny = max(1, len(xs) - 1), max(1, len(ys) - 1)
+    blocked = [[False] * nx for _ in range(ny)]
+    for ry in range(ny):
+        cy = (ys[ry] + ys[ry + 1]) // 2
+        for cx in range(nx):
+            cx_mid = (xs[cx] + xs[cx + 1]) // 2
+            for r in strokes:
+                if r.x <= cx_mid < r.x + r.w and r.y <= cy < r.y + r.h:
+                    blocked[ry][cx] = True
+                    break
+
+    rects: list[Rect] = []
+    active: dict[tuple[int, int], Rect] = {}
+    for ry in range(ny):
+        runs: list[tuple[int, int]] = []
+        start: int | None = None
+        for cx in range(nx):
+            if not blocked[ry][cx]:
+                if start is None:
+                    start = cx
+            elif start is not None:
+                runs.append((start, cx - 1))
+                start = None
+        if start is not None:
+            runs.append((start, nx - 1))
+
+        next_active: dict[tuple[int, int], Rect] = {}
+        for c0, c1 in runs:
+            key = (c0, c1)
+            if key in active:
+                prev = active[key]
+                next_active[key] = Rect(prev.x, prev.y, prev.w, ys[ry + 1] - prev.y)
+            else:
+                next_active[key] = Rect(xs[c0], ys[ry], xs[c1 + 1] - xs[c0], ys[ry + 1] - ys[ry])
+        for key, r in active.items():
+            if key not in next_active:
+                rects.append(r)
+        active = next_active
+
+    rects.extend(active.values())
+    return [r for r in rects if r.w > 0 and r.h > 0]
+
+
 def compute_layout_year_three_band(
     imgs: Sequence[ImgInfo],
     canvas: CanvasSpec,
@@ -861,13 +926,12 @@ def compute_layout_year_three_band(
 
     placed_all: list[PlacedImg] = []
 
-    # 计算中间区域的数字相关矩形
-    hole_rects: list[Rect] = []
-    gap_rects: list[Rect] = []
-    side_rects: list[Rect] = []
-    hole_digit_map: list[str] = []  # 记录每个缺口属于哪个数字
+    # 中间区域以「数字笔画遮罩的精确互补自由矩形」作为照片槽位：
+    # 自由矩形与数字笔画严格互补（无重叠、无空隙），既不会留下细线，
+    # 也不会让照片伸入笔画下方而被遮罩裁掉，从而完整保留每张图片。
     digit_mask_mid = Image.new("L", (w, max(1, mh)), 0)
-    
+    mid_free: list[Rect] = []
+
     if band_mid.h > 0:
         mid_canvas = CanvasSpec(w, mh)
         boxes = text_digit_boxes(
@@ -877,7 +941,15 @@ def compute_layout_year_three_band(
             box_h_rel=float(digit_box_h_rel),
             gap_rel=float(digit_gap_rel),
         )
-
+        strokes: list[Rect] = []
+        for ch, br in zip(year.strip(), boxes):
+            strokes.extend(
+                block_digit_stroke_rects(
+                    ch, br,
+                    stroke_rel=float(digit_stroke_rel),
+                    inset_rel=float(digit_inset_rel),
+                )
+            )
         masks = block_text_digit_masks(
             year,
             canvas=mid_canvas,
@@ -888,125 +960,85 @@ def compute_layout_year_three_band(
             inset_rel=float(digit_inset_rel),
         )
         if masks:
+            # 与 block_digit_stroke_rects 逐像素一致，不再腐蚀，避免 1px 边缘错位
             digit_mask_mid = union_masks(masks, (w, mh))
-            digit_mask_mid = digit_mask_mid.filter(
-            ImageFilter.MinFilter(3)
-)
 
-        # 获取数字缺口区域（放图片），同时记录每个缺口属于哪个数字
-        for ch, br in zip(year.strip(), boxes):
-            digit_holes = block_digit_hole_rects(
-                ch,
-                br,
-                stroke_rel=float(digit_stroke_rel),
-                inset_rel=float(digit_inset_rel),
-            )
-            hole_rects.extend(digit_holes)
-            hole_digit_map.extend([ch] * len(digit_holes))  # 记录属于哪个数字
-        
-        # 获取数字之间的间隙槽位（每个间隙放2张竖图，覆盖整个高度，扩展到笔画边缘）
-        gap_slot_rects = text_digit_gap_slot_rects(
-            year,
-            canvas=mid_canvas,
-            box_w_rel=float(digit_box_w_rel),
-            box_h_rel=float(digit_box_h_rel),
-            gap_rel=float(digit_gap_rel),
-            stroke_rel=float(digit_stroke_rel),
-            imgs_per_gap=2,
-        )
-        
-        # 获取数字区域两侧的槽位（每侧放2张竖图，覆盖整个高度，扩展到笔画边缘）
-        side_slot_rects = text_side_gap_slot_rects(
-            year,
-            canvas=mid_canvas,
-            box_w_rel=float(digit_box_w_rel),
-            box_h_rel=float(digit_box_h_rel),
-            gap_rel=float(digit_gap_rel),
-            stroke_rel=float(digit_stroke_rel),
-            imgs_per_side=2,
-        )
-    else:
-        gap_slot_rects = []
-        side_slot_rects = []
+        free_rects = _complementary_free_rects(strokes, w, mh)
+        # 中间带顶部/底部贯通全宽的自由条并入上下带，使上下带照片紧贴数字笔画
+        top_ext = 0
+        bot_ext = 0
+        for r in free_rects:
+            if r.x == 0 and r.w == w and r.y + r.h <= mh // 2:
+                top_ext = max(top_ext, r.h)
+            elif r.x == 0 and r.w == w and r.y >= mh // 2:
+                bot_ext = max(bot_ext, r.h)
+            else:
+                mid_free.append(Rect(r.x, r.y - top_ext, r.w, r.h))
 
-    # 计算中间区域需要的图片数量：缺口 + 间隙槽位 + 两侧槽位
-    mid_slot_count = len(hole_rects) + len(gap_slot_rects) + len(side_slot_rects)
-    mid_slot_count = min(mid_slot_count, budget)
-    remaining = max(0, budget - mid_slot_count)
+        band_top = Rect(0, 0, w, band_top.h + top_ext)
+        band_mid = Rect(0, band_top.h, w, mh - top_ext - bot_ext)
+        band_bot = Rect(0, band_top.h + band_mid.h, w, band_bot.h + bot_ext)
+        digit_mask_mid = digit_mask_mid.crop((0, top_ext, w, mh - bot_ext))
 
-    # 需要的竖图数量 = 间隙槽位 + 两侧槽位
-    needed_vertical = len(gap_slot_rects) + len(side_slot_rects)
+    # 过宽的横向自由矩形拆成两格，降低单格长宽比以匹配原图比例、减少裁切
+    mid_slots: list[Rect] = []
+    for r in mid_free:
+        if r.w >= 160 and r.w > 2.4 * r.h:
+            w1 = r.w // 2
+            mid_slots.append(Rect(r.x, r.y, w1, r.h))
+            mid_slots.append(Rect(r.x + w1, r.y, r.w - w1, r.h))
+        else:
+            mid_slots.append(r)
 
     # 上下区域按面积分配剩余图片
     a_top = band_top.area
     a_bot = band_bot.area
     a_sum = max(1, a_top + a_bot)
-
+    remaining = max(0, budget - min(len(mid_slots), budget))
     top_k = int(round(remaining * (a_top / float(a_sum)))) if a_top > 0 else 0
     top_k = max(0, min(top_k, remaining))
     bot_k = max(0, remaining - top_k)
 
-    # 先为中间区域预留图片，再分配上下区域
     # 分离横图和竖图
-    horizontal_pool = [img for img in pool if img.aspect >= 1.0]  # 横图
-    vertical_pool = [img for img in pool if img.aspect < 1.0]     # 竖图
-    
+    horizontal_pool = [img for img in pool if img.aspect >= 1.0]
+    vertical_pool = [img for img in pool if img.aspect < 1.0]
     rng.shuffle(horizontal_pool)
     rng.shuffle(vertical_pool)
-    
-    # 记录需要旋转的图片路径
-    rotate_paths: set[Path] = set()
-    
-    # 为中间区域分配图片（先分配，避免重复）
-    # 1. 为缺口分配图片（0的缺口强制使用竖图）
-    hole_assigned: list[ImgInfo] = []
-    
-    for i, rr in enumerate(hole_rects):
-        digit_ch = hole_digit_map[i] if i < len(hole_digit_map) else ''
-        
-        # 0的缺口强制使用竖图
-        if digit_ch == '0':
-            if vertical_pool:
-                hole_assigned.append(vertical_pool.pop(0))
-            elif horizontal_pool:
-                # 旋转横图
-                img = horizontal_pool.pop(0)
-                rotate_paths.add(img.path)
-                hole_assigned.append(ImgInfo(path=img.path, w=img.h, h=img.w))
-            else:
-                hole_assigned.append(None)  # type: ignore
-        else:
-            # 其他数字使用横图
-            if horizontal_pool:
-                hole_assigned.append(horizontal_pool.pop(0))
-            elif vertical_pool:
-                hole_assigned.append(vertical_pool.pop(0))
-            else:
-                hole_assigned.append(None)  # type: ignore
-    
-    # 过滤掉None
-    hole_assigned = [img for img in hole_assigned if img is not None]
-    
-    # 2. 为间隙和侧边分配竖图
-    vertical_assigned: list[ImgInfo] = []
-    for _ in range(needed_vertical):
-        if vertical_pool:
-            vertical_assigned.append(vertical_pool.pop(0))
-        elif horizontal_pool:
-            # 需要旋转横图
-            img = horizontal_pool.pop(0)
-            rotate_paths.add(img.path)
-            vertical_assigned.append(ImgInfo(path=img.path, w=img.h, h=img.w))
-    
-    # 3. 剩余图片用于上下区域
-    remaining_pool = horizontal_pool + vertical_pool
-    rng.shuffle(remaining_pool)
+    available = horizontal_pool + vertical_pool
+    rng.shuffle(available)
 
-    # 上区域照片
-    top_imgs = remaining_pool[:top_k] if top_k > 0 else []
-    
-    # 下区域照片
-    bot_imgs = remaining_pool[top_k:top_k + bot_k] if bot_k > 0 else []
+    # 为每个互补自由矩形选比例最匹配的图片（必要时旋转），减少裁切且不重复
+    mid_assigned: list[tuple[Rect, ImgInfo, int]] = []
+    for r in mid_slots:
+        target = r.w / float(r.h) if r.h else 1.0
+        if available:
+            best_idx, best_rotate, best_err = 0, 0, float("inf")
+            for idx, info in enumerate(available):
+                a = max(float(info.aspect), 1e-6)
+                err0 = abs(math.log(a / max(target, 1e-6)))
+                err90 = abs(math.log((1.0 / a) / max(target, 1e-6)))
+                err, rot = (err0, 0) if err0 <= err90 else (err90, 90)
+                if err < best_err:
+                    best_err, best_idx, best_rotate = err, idx, rot
+            info = available.pop(best_idx)
+            mid_assigned.append((r, info, best_rotate))
+        elif mid_assigned:
+            ref = mid_assigned[len(mid_assigned) % len(mid_assigned)]
+            mid_assigned.append((r, ref[1], ref[2]))
+
+    # 剩余图片用于上下区域；不足时循环复用，确保上下带与中间带无缝衔接
+    remaining_pool = available
+    rng.shuffle(remaining_pool)
+    if not remaining_pool and pool:
+        remaining_pool = list(pool)
+    if remaining_pool:
+        top_k = max(top_k, 1) if band_top.h > 0 else 0
+        bot_k = max(bot_k, 1) if band_bot.h > 0 else 0
+        top_imgs = [remaining_pool[i % len(remaining_pool)] for i in range(top_k)]
+        bot_imgs = [remaining_pool[(top_k + i) % len(remaining_pool)] for i in range(bot_k)]
+    else:
+        top_imgs = []
+        bot_imgs = []
 
     # 上区域布局
     if band_top.h > 0 and top_imgs:
@@ -1038,149 +1070,19 @@ def compute_layout_year_three_band(
         for p in local:
             placed_all.append(PlacedImg(path=p.path, x=p.x + band_bot.x, y=p.y + band_bot.y, w=p.w, h=p.h))
 
-    # 中间区域：数字缺口放图片（使用预先分配的图片）
-    if band_mid.h > 0 and hole_rects:
-        for i, rr in enumerate(hole_rects):
-            if i < len(hole_assigned):
-                info = hole_assigned[i]
-                rotate = 90 if info.path in rotate_paths else 0
-                placed_all.append(
-                    PlacedImg(
-                        path=info.path,
-                        x=rr.x,
-                        y=rr.y + band_mid.y,
-                        w=rr.w,
-                        h=rr.h,
-                        rotate=rotate,
-                    )
+    # 中间区域：每个互补自由矩形放一张完整图片，与数字笔画严丝合缝
+    if band_mid.h > 0:
+        for r, img, rotate in mid_assigned:
+            placed_all.append(
+                PlacedImg(
+                    path=img.path,
+                    x=r.x,
+                    y=r.y + band_mid.y,
+                    w=r.w,
+                    h=r.h,
+                    rotate=rotate,
                 )
-
-    # 中间区域：数字间隙槽位放竖图（根据图片比例分配高度，避免裁切）
-    if band_mid.h > 0 and gap_slot_rects:
-        # 按间隙分组处理（每个间隙有多个槽位）
-        imgs_per_gap = 2
-        n_gaps = len(gap_slot_rects) // imgs_per_gap if imgs_per_gap > 0 else 0
-        vert_idx = 0
-        
-        for gap_i in range(n_gaps):
-            # 获取这个间隙的基础信息（用第一个槽位）
-            base_slot = gap_slot_rects[gap_i * imgs_per_gap]
-            gap_x = base_slot.x
-            gap_w = base_slot.w
-            gap_total_h = mh  # 整个中间带高度
-            
-            # 收集这个间隙要放的图片（使用预先分配的竖图）
-            gap_imgs = []
-            for j in range(imgs_per_gap):
-                if vert_idx + j < len(vertical_assigned):
-                    gap_imgs.append(vertical_assigned[vert_idx + j])
-            
-            if not gap_imgs:
-                vert_idx += imgs_per_gap
-                continue
-            
-            # 根据图片比例分配高度（保持原始比例，填满宽度后计算高度）
-            scaled_heights = []
-            for img in gap_imgs:
-                # 图片缩放到槽位宽度后的高度
-                scale = gap_w / img.w if img.w > 0 else 1
-                scaled_h = int(round(img.h * scale))
-                scaled_heights.append(max(1, scaled_h))
-            
-            # 按比例分配总高度
-            total_scaled_h = sum(scaled_heights)
-            if total_scaled_h > 0:
-                allocated_heights = []
-                remaining_h = gap_total_h
-                for i, sh in enumerate(scaled_heights):
-                    if i == len(scaled_heights) - 1:
-                        h = remaining_h
-                    else:
-                        h = int(round(gap_total_h * (sh / total_scaled_h)))
-                        h = min(h, remaining_h)
-                    allocated_heights.append(max(1, h))
-                    remaining_h -= h
-            else:
-                allocated_heights = [gap_total_h // len(gap_imgs)] * len(gap_imgs)
-            
-            # 放置图片（添加旋转标记）
-            current_y = 0
-            for j, img in enumerate(gap_imgs):
-                rotate = 90 if img.path in rotate_paths else 0
-                placed_all.append(
-                    PlacedImg(
-                        path=img.path,
-                        x=gap_x,
-                        y=current_y + band_mid.y,
-                        w=gap_w,
-                        h=allocated_heights[j],
-                        rotate=rotate,
-                    )
-                )
-                current_y += allocated_heights[j]
-            
-            vert_idx += len(gap_imgs)
-
-    # 中间区域：两侧槽位放竖图（根据图片比例分配高度，避免裁切）
-    if band_mid.h > 0 and side_slot_rects:
-        imgs_per_side = 2
-        n_sides = len(side_slot_rects) // imgs_per_side if imgs_per_side > 0 else 0
-        vert_idx = len(gap_slot_rects)  # 继续用竖图（从gap分配后继续）
-        
-        for side_i in range(n_sides):
-            base_slot = side_slot_rects[side_i * imgs_per_side]
-            side_x = base_slot.x
-            side_w = base_slot.w
-            side_total_h = mh
-            
-            # 收集这个侧边要放的图片（使用预先分配的竖图）
-            side_imgs = []
-            for j in range(imgs_per_side):
-                if vert_idx + j < len(vertical_assigned):
-                    side_imgs.append(vertical_assigned[vert_idx + j])
-            
-            if not side_imgs:
-                vert_idx += imgs_per_side
-                continue
-            
-            # 根据图片比例分配高度
-            scaled_heights = []
-            for img in side_imgs:
-                scale = side_w / img.w if img.w > 0 else 1
-                scaled_h = int(round(img.h * scale))
-                scaled_heights.append(max(1, scaled_h))
-            
-            total_scaled_h = sum(scaled_heights)
-            if total_scaled_h > 0:
-                allocated_heights = []
-                remaining_h = side_total_h
-                for i, sh in enumerate(scaled_heights):
-                    if i == len(scaled_heights) - 1:
-                        h = remaining_h
-                    else:
-                        h = int(round(side_total_h * (sh / total_scaled_h)))
-                        h = min(h, remaining_h)
-                    allocated_heights.append(max(1, h))
-                    remaining_h -= h
-            else:
-                allocated_heights = [side_total_h // len(side_imgs)] * len(side_imgs)
-            
-            current_y = 0
-            for j, img in enumerate(side_imgs):
-                rotate = 90 if img.path in rotate_paths else 0
-                placed_all.append(
-                    PlacedImg(
-                        path=img.path,
-                        x=side_x,
-                        y=current_y + band_mid.y,
-                        w=side_w,
-                        h=allocated_heights[j],
-                        rotate=rotate,
-                    )
-                )
-                current_y += allocated_heights[j]
-            
-            vert_idx += len(side_imgs)
+            )
 
     forbidden = Image.new("L", (w, h), 0)
     if band_mid.h > 0:
@@ -1395,7 +1297,8 @@ def block_text_digit_masks(
         draw = ImageDraw.Draw(m)
         rects = block_digit_stroke_rects(ch, r, stroke_rel=float(stroke_rel), inset_rel=float(inset_rel))
         for rr in rects:
-            draw.rectangle((rr.x, rr.y, rr.x + rr.w, rr.y + rr.h), fill=255)
+            # Pillow 的 rectangle 为闭区间；用 w-1/h-1 与半开区间 [x, x+w) 严格对齐，避免多出 1px 边缘
+            draw.rectangle((rr.x, rr.y, rr.x + rr.w - 1, rr.y + rr.h - 1), fill=255)
         masks.append(m)
 
     return masks
