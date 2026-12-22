@@ -32,6 +32,7 @@
 
 - **Conventions & constraints**
   - Keep everything ASCII unless a file already uses other characters (UI strings are Chinese where present).
+  - **Image orientation matching**: minimize rotation and preserve each photo's original landscape/portrait orientation (`rotate=0`). Never rotate a landscape photo into a portrait slot, and never place a portrait photo in a landscape slot. In `compute_layout_year_three_band`, match slot orientation (`r.w >= r.h` -> landscape) with photo orientation (`aspect >= 1.0` -> landscape), pick the closest aspect ratio within the same orientation, and reuse a same-orientation photo when that pool is exhausted instead of rotating or crossing orientations.
   - Respect randomness controls: reuse seeds for reproducible previews/saves; slice parameters tuned for balanced tiles, avoid pushing `slice_min_share > 0.49`.
   - Large images allowed by raising `Image.MAX_IMAGE_PIXELS`; still validate positive dimensions before resizing.
 

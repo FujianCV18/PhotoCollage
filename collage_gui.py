@@ -40,6 +40,18 @@ def _rgb_to_hex(rgb: tuple[int, int, int]) -> str:
     return "#{:02X}{:02X}{:02X}".format(*rgb)
 
 
+def _folder_snapshot(folder: Path, recursive: bool) -> dict[str, tuple[int, int]]:
+    """目标文件夹内图片文件的快照：路径 -> (文件大小, 修改时间ns)。"""
+    snap: dict[str, tuple[int, int]] = {}
+    for p in collage.iter_image_files(folder, recursive=recursive):
+        try:
+            st = p.stat()
+            snap[str(p)] = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            snap[str(p)] = (-1, -1)
+    return snap
+
+
 class CollageGui(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -49,6 +61,7 @@ class CollageGui(tk.Tk):
         self._infos: list[collage.ImgInfo] | None = None
         self._last_image = None
         self._last_seed: int | None = None
+        self._folder_snapshot: dict[str, tuple[int, int]] | None = None
 
         self.input_var = tk.StringVar(value=r"D:\STUDY\photo pack\input")
         self.output_var = tk.StringVar(value=str(Path.cwd() / "collage.jpg"))
@@ -234,6 +247,7 @@ class CollageGui(tk.Tk):
             self._last_seed = None
             self._last_key = None
             self._last_image = None
+            self._folder_snapshot = None
             self._files_total = None
             self._files_used = None
             self.images_var.set("")
@@ -277,16 +291,21 @@ class CollageGui(tk.Tk):
             files = files[:500]
         self._files_used = len(files)
         if self._files_total is not None and self._files_used is not None:
-            if self._files_total > self._files_used:
-                self.images_var.set(f"图片: 发现 {self._files_total} 张; 使用 {self._files_used} 张 (上限500)")
-            else:
-                self.images_var.set(f"图片: 使用 {self._files_used} 张")
+            total, used = self._files_total, self._files_used
+            text = (
+                f"图片: 发现 {total} 张; 使用 {used} 张 (上限500)"
+                if total > used
+                else f"图片: 使用 {used} 张"
+            )
+            # _ensure_infos 在渲染线程中执行，Tk 变量更新必须交回主线程，避免跨线程死锁
+            self.after(0, lambda t=text: self.images_var.set(t))
 
         infos = collage.collect_img_infos(files)
         if len(infos) < 2:
             raise RuntimeError("Need at least 2 readable images")
 
         self._infos = infos
+        self._folder_snapshot = _folder_snapshot(folder, bool(self.recursive_var.get()))
         return infos
 
     def _max_cells(self, infos: list[collage.ImgInfo]) -> int:
@@ -383,11 +402,35 @@ class CollageGui(tk.Tk):
         th = threading.Thread(target=self._render, args=(refresh,), daemon=True)
         th.start()
 
+    def _folder_changed(self) -> bool:
+        prev = getattr(self, "_folder_snapshot", None)
+        if prev is None:
+            return True
+        try:
+            return _folder_snapshot(
+                Path(self.input_var.get()), bool(self.recursive_var.get())
+            ) != prev
+        except OSError:
+            return True
+
     def _on_preview(self) -> None:
         self._last_seed = None
         self._run_render(refresh=True)
 
     def _on_refresh(self) -> None:
+        if not self._folder_changed():
+            self.status_var.set("文件夹未变化，保持当前内容")
+            return
+        self._infos = None
+        self._last_seed = None
+        self._last_key = None
+        self._last_image = None
+        self._folder_snapshot = None
+        self._files_total = None
+        self._files_used = None
+        self.images_var.set("")
+        self.status_var.set("")
+        self.stats_var.set("")
         self._run_render(refresh=True)
 
     def _on_save(self) -> None:
@@ -464,6 +507,7 @@ class YearCollageTab(ttk.Frame):
         self._infos: list[collage.ImgInfo] | None = None
         self._last_seed: int | None = None
         self._last_key: tuple | None = None
+        self._folder_snapshot: dict[str, tuple[int, int]] | None = None
 
         self.input_var = tk.StringVar(value=r"D:\STUDY\photo pack\input")
         self.output_var = tk.StringVar(value=str(Path.cwd() / "collage_year.jpg"))
@@ -474,9 +518,9 @@ class YearCollageTab(ttk.Frame):
 
         self.year_var = tk.StringVar(value="2025")
 
-        # 渐变配色（顶部 -> 底部），默认使用「落日」模板，可切换预设或自选
+        # 渐变配色（顶部 -> 底部），默认沿用命令行原版渐变，可切换预设或自选
         self.year_style_var = tk.StringVar(value="渐变")
-        _preset_name, top_hex, bot_hex = YEAR_GRADIENT_PRESETS[0]
+        top_hex, bot_hex = "#FFD166", "#EF476F"
         self.grad_top_var = tk.StringVar(value=top_hex)
         self.grad_bot_var = tk.StringVar(value=bot_hex)
         self.year_grad_top = _hex_to_rgb(top_hex, (255, 209, 102))
@@ -798,22 +842,28 @@ class YearCollageTab(ttk.Frame):
         if m.size != img.size:
             m = m.resize(img.size, resample=collage.Image.Resampling.NEAREST)
 
-        # 与参考页一致的线性竖向渐变；先生成 1×H 条带再拉伸，避免逐像素双重循环
+        # 与 collage.build_collage 的 forbidden_fill 完全一致：
+        # 按数字笔画遮罩的 bbox 高度映射、gamma=2.0；1×H 条带拉伸避免逐像素双重循环
+        bbox = m.getbbox()
+        if bbox is None:
+            return img
+        x0, y0, x1, y1 = bbox
+        patch_w, patch_h = max(1, x1 - x0), max(1, y1 - y0)
         top = self.year_grad_top
         bot = self.year_grad_bot
-        h = max(1, img.size[1])
-        strip = Image.new("RGB", (1, h))
+        strip = Image.new("RGB", (1, patch_h))
         px = strip.load()
-        for y in range(h):
-            t = y / float(h - 1) if h > 1 else 0.0
+        for y in range(patch_h):
+            t = y / float(patch_h - 1) if patch_h > 1 else 0.0
+            t = max(0.0, min(1.0, t)) ** 2.0
             px[0, y] = (
                 int(round(top[0] * (1 - t) + bot[0] * t)),
                 int(round(top[1] * (1 - t) + bot[1] * t)),
                 int(round(top[2] * (1 - t) + bot[2] * t)),
             )
-        grad = strip.resize(img.size, resample=Image.Resampling.NEAREST)
+        grad = strip.resize((patch_w, patch_h), resample=Image.Resampling.NEAREST)
         out = img.copy()
-        out.paste(grad, (0, 0), mask=m)
+        out.paste(grad, (x0, y0), mask=m.crop(bbox))
         return out
 
     def _choose_input(self) -> None:
@@ -867,16 +917,21 @@ class YearCollageTab(ttk.Frame):
             files = files[:500]
         self._files_used = len(files)
         if self._files_total is not None and self._files_used is not None:
-            if self._files_total > self._files_used:
-                self.images_var.set(f"图片: 发现 {self._files_total} 张; 使用 {self._files_used} 张 (上限500)")
-            else:
-                self.images_var.set(f"图片: 使用 {self._files_used} 张")
+            total, used = self._files_total, self._files_used
+            text = (
+                f"图片: 发现 {total} 张; 使用 {used} 张 (上限500)"
+                if total > used
+                else f"图片: 使用 {used} 张"
+            )
+            # _ensure_infos 在渲染线程中执行，Tk 变量更新必须交回主线程，避免跨线程死锁
+            self.after(0, lambda t=text: self.images_var.set(t))
 
         infos = collage.collect_img_infos(files)
         if len(infos) < 2:
             raise RuntimeError("Need at least 2 readable images")
 
         self._infos = infos
+        self._folder_snapshot = _folder_snapshot(folder, bool(self.recursive_var.get()))
         return infos
 
     def _max_cells(self, infos: list[collage.ImgInfo]) -> int:
@@ -993,11 +1048,36 @@ class YearCollageTab(ttk.Frame):
         th = threading.Thread(target=self._render, args=(refresh, high_quality), daemon=True)
         th.start()
 
+    def _folder_changed(self) -> bool:
+        prev = getattr(self, "_folder_snapshot", None)
+        if prev is None:
+            return True
+        try:
+            return _folder_snapshot(
+                Path(self.input_var.get()), bool(self.recursive_var.get())
+            ) != prev
+        except OSError:
+            return True
+
     def _on_preview(self) -> None:
         self._last_seed = None
         self._run_render(refresh=True, high_quality=False)
 
     def _on_refresh(self) -> None:
+        if not self._folder_changed():
+            self.status_var.set("文件夹未变化，保持当前内容")
+            return
+        self._infos = None
+        self._last_seed = None
+        self._last_key = None
+        self._last_preview_img = None
+        self._last_forbidden_mask = None
+        self._folder_snapshot = None
+        self._files_total = None
+        self._files_used = None
+        self.images_var.set("")
+        self.status_var.set("")
+        self.stats_var.set("")
         self._run_render(refresh=True, high_quality=False)
 
     def _on_save(self) -> None:

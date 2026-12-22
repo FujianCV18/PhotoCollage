@@ -999,35 +999,51 @@ def compute_layout_year_three_band(
     top_k = max(0, min(top_k, remaining))
     bot_k = max(0, remaining - top_k)
 
-    # 分离横图和竖图
+    # 方向匹配：保持图片原始横竖方向，不旋转（横图不转竖图、横槽不放竖图）
     horizontal_pool = [img for img in pool if img.aspect >= 1.0]
     vertical_pool = [img for img in pool if img.aspect < 1.0]
     rng.shuffle(horizontal_pool)
     rng.shuffle(vertical_pool)
-    available = horizontal_pool + vertical_pool
-    rng.shuffle(available)
 
-    # 为每个互补自由矩形选比例最匹配的图片（必要时旋转），减少裁切且不重复
+    def _pick_best(candidates: list[ImgInfo], target: float) -> int:
+        best_idx, best_err = 0, float("inf")
+        for idx, info in enumerate(candidates):
+            a = max(float(info.aspect), 1e-6)
+            err = abs(math.log(a / max(target, 1e-6)))
+            if err < best_err:
+                best_err, best_idx = err, idx
+        return best_idx
+
+    # 为每个互补自由矩形选同方向、比例最匹配的图片，全程 rotate=0
     mid_assigned: list[tuple[Rect, ImgInfo, int]] = []
+    used_h: list[ImgInfo] = []
+    used_v: list[ImgInfo] = []
     for r in mid_slots:
         target = r.w / float(r.h) if r.h else 1.0
-        if available:
-            best_idx, best_rotate, best_err = 0, 0, float("inf")
-            for idx, info in enumerate(available):
-                a = max(float(info.aspect), 1e-6)
-                err0 = abs(math.log(a / max(target, 1e-6)))
-                err90 = abs(math.log((1.0 / a) / max(target, 1e-6)))
-                err, rot = (err0, 0) if err0 <= err90 else (err90, 90)
-                if err < best_err:
-                    best_err, best_idx, best_rotate = err, idx, rot
-            info = available.pop(best_idx)
-            mid_assigned.append((r, info, best_rotate))
-        elif mid_assigned:
-            ref = mid_assigned[len(mid_assigned) % len(mid_assigned)]
-            mid_assigned.append((r, ref[1], ref[2]))
+        want_landscape = r.w >= r.h
+        primary = horizontal_pool if want_landscape else vertical_pool
+        fallback = vertical_pool if want_landscape else horizontal_pool
+        used_primary = used_h if want_landscape else used_v
+        used_fallback = used_v if want_landscape else used_h
+
+        if primary:
+            info = primary.pop(_pick_best(primary, target))
+            used_primary.append(info)
+        elif used_primary:
+            # 同方向图片耗尽时复用同方向图片，避免旋转或把异方向图放进槽位
+            info = used_primary[len(mid_assigned) % len(used_primary)]
+        elif fallback:
+            # 图库完全没有该方向图片时才用另一方向，仍保持原始方向不旋转
+            info = fallback.pop(_pick_best(fallback, target))
+            used_fallback.append(info)
+        elif used_fallback:
+            info = used_fallback[len(mid_assigned) % len(used_fallback)]
+        else:
+            continue
+        mid_assigned.append((r, info, 0))
 
     # 剩余图片用于上下区域；不足时循环复用，确保上下带与中间带无缝衔接
-    remaining_pool = available
+    remaining_pool = horizontal_pool + vertical_pool
     rng.shuffle(remaining_pool)
     if not remaining_pool and pool:
         remaining_pool = list(pool)
